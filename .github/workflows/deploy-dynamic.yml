@@ -1,0 +1,204 @@
+name: Deploy static-hello-world
+ 
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+ 
+env:
+  APP_SLUG: ${{ vars.APP_SLUG }}
+  FRONTEND_PORT: ${{ vars.FRONTEND_PORT }}
+  API_PORT: ${{ vars.API_PORT }}
+  DOMAIN: ${{ vars.DOMAIN }}
+  STACK: ${{ vars.STACK }}
+ 
+jobs:
+  # ── Build on GitHub-hosted runner (free minutes) ─────────────────────
+  build:
+    name: Build images
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+ 
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+ 
+      - name: Set short SHA
+        id: sha
+        run: echo "short=${{  github.sha  }}" >> $GITHUB_OUTPUT
+ 
+      - name: Build frontend image tar
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          tags: |
+            ${{ env.APP_SLUG }}-frontend:${{ github.sha }}
+            ${{ env.APP_SLUG }}-frontend:latest
+          outputs: type=docker,dest=/tmp/frontend-image.tar
+ 
+      - name: Build API image tar
+        if: env.STACK != 'static'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.api
+          push: false
+          tags: |
+            ${{ env.APP_SLUG }}-api:${{ github.sha }}
+            ${{ env.APP_SLUG }}-api:latest
+          outputs: type=docker,dest=/tmp/api-image.tar
+ 
+      - name: Save SHA for deploy job
+        run: echo "${{ github.sha }}" > sha.txt
+ 
+      - name: Upload deploy artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-meta
+          path: |
+            sha.txt
+            /tmp/frontend-image.tar
+            /tmp/api-image.tar
+          if-no-files-found: ignore
+          retention-days: 1
+ 
+  # ── Deploy on self-hosted Hetzner VPS runner ─────────────────────────
+  deploy:
+    name: Deploy to VPS
+    runs-on:
+      - self-hosted
+      - hetzner
+      - production
+    needs: build
+    permissions:
+      packages: read
+ 
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+ 
+      - name: Download deploy meta
+        uses: actions/download-artifact@v4
+        with:
+          name: deploy-meta
+ 
+      - name: Set image SHA
+        id: sha
+        run: echo "full=$(cat sha.txt)" >> $GITHUB_OUTPUT
+
+      - name: Load frontend image
+        run: docker load -i frontend-image.tar
+
+      - name: Load API image
+        if: env.STACK != 'static'
+        run: docker load -i api-image.tar
+ 
+      - name: Provision database (idempotent)
+        if: env.STACK != 'static'
+        run: |
+          sudo bash ~/scripts/provision-db.sh \
+            "${{ env.APP_SLUG }}" \
+            "${{ secrets.DB_PASSWORD }}"
+ 
+      - name: Prepare app directory
+        run: mkdir -p "/opt/apps/${{ env.APP_SLUG }}"
+ 
+      - name: Write .env file
+        run: |
+          cat > "/opt/apps/${{ env.APP_SLUG }}/.env" <<EOF
+          APP_SLUG=${{ env.APP_SLUG }}
+          FRONTEND_PORT=${{ env.FRONTEND_PORT }}
+          API_PORT=${{ env.API_PORT }}
+          DATABASE_URL=postgresql://${{ env.APP_SLUG }}_user:${{ secrets.DB_PASSWORD }}@host.docker.internal:5432/${{ env.APP_SLUG }}_db
+          NODE_ENV=production
+          EOF
+ 
+      - name: Write docker-compose.yml
+        run: |
+          FRONTEND_IMAGE="${{ env.APP_SLUG }}-frontend:${{ steps.sha.outputs.full }}"
+          API_IMAGE="${{ env.APP_SLUG }}-api:${{ steps.sha.outputs.full }}"
+          cat > "/opt/apps/${{ env.APP_SLUG }}/docker-compose.yml" <<EOF
+          version: "3.9"
+          services:
+            frontend:
+              image: ${FRONTEND_IMAGE}
+              restart: unless-stopped
+              ports:
+                - "${{ env.FRONTEND_PORT }}:80"
+              env_file: .env
+          EOF
+          if [[ "${{ env.STACK }}" != "static" ]]; then
+          cat >> "/opt/apps/${{ env.APP_SLUG }}/docker-compose.yml" <<EOF
+ 
+            api:
+              image: ${API_IMAGE}
+              restart: unless-stopped
+              ports:
+                - "${{ env.API_PORT }}:8080"
+              env_file: .env
+              extra_hosts:
+                - "host.docker.internal:host-gateway"
+          EOF
+          fi
+ 
+      - name: Tag current as rollback
+        run: |
+          docker tag ${{ env.APP_SLUG }}-frontend:latest \
+            ${{ env.APP_SLUG }}-frontend:rollback 2>/dev/null || true
+          if [[ "${{ env.STACK }}" != "static" ]]; then
+            docker tag ${{ env.APP_SLUG }}-api:latest \
+              ${{ env.APP_SLUG }}-api:rollback 2>/dev/null || true
+          fi
+ 
+      - name: Start containers
+        run: |
+          cd "/opt/apps/${{ env.APP_SLUG }}"
+          docker compose up -d --force-recreate --remove-orphans
+ 
+      - name: Health check frontend
+        run: |
+          for i in $(seq 1 10); do
+            curl -sf "http://localhost:${{ env.FRONTEND_PORT }}/" && echo "✅ Frontend healthy" && exit 0
+            echo "Attempt $i/10 — waiting 3s..." && sleep 3
+          done
+          echo "❌ Frontend health check failed" && exit 1
+ 
+      - name: Health check API
+        if: env.STACK != 'static'
+        run: |
+          for i in $(seq 1 10); do
+            curl -sf "http://localhost:${{ env.API_PORT }}/health" && echo "✅ API healthy" && exit 0
+            echo "Attempt $i/10 — waiting 3s..." && sleep 3
+          done
+          echo "❌ API health check failed" && exit 1
+ 
+      - name: Configure Nginx vhost
+        run: |
+          sudo bash ~/scripts/nginx-vhost.sh \
+            "${{ env.APP_SLUG }}" \
+            "${{ env.DOMAIN }}" \
+            "${{ env.FRONTEND_PORT }}" \
+            "${{ env.API_PORT }}" \
+            "${{ env.STACK }}"
+ 
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "⚠️ Deploy failed — rolling back"
+          cd "/opt/apps/${{ env.APP_SLUG }}"
+          docker tag ${{ env.APP_SLUG }}-frontend:rollback \
+            ${{ env.APP_SLUG }}-frontend:latest 2>/dev/null || true
+          docker compose up -d --force-recreate
+          echo "✅ Rolled back"
+ 
+      - name: Done
+        if: success()
+        run: |
+          echo "✅ ${{ env.APP_SLUG }} deployed"
+          echo "   Frontend : https://app-${{ env.APP_SLUG }}.${{ env.DOMAIN }}"
+          if [[ "${{ env.STACK }}" != "static" ]]; then
+            echo "   API      : https://api-${{ env.APP_SLUG }}.${{ env.DOMAIN }}"
+          fi

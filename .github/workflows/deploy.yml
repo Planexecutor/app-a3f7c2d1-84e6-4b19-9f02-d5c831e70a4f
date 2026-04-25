@@ -1,0 +1,96 @@
+name: Deploy Static static-hello-world
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  APP_SLUG: ${{ vars.APP_SLUG }}
+  FRONTEND_PORT: ${{ vars.FRONTEND_PORT }}
+  DOMAIN: ${{ vars.DOMAIN }}
+  STACK: static
+
+jobs:
+  build:
+    name: Build static frontend image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build frontend image tar
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          tags: |
+            ${{ env.APP_SLUG }}-frontend:${{ github.sha }}
+            ${{ env.APP_SLUG }}-frontend:latest
+          outputs: type=docker,dest=/tmp/frontend-image.tar
+
+      - name: Save SHA for deploy job
+        run: echo "${{ github.sha }}" > sha.txt
+
+      - name: Upload deploy artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-meta
+          path: |
+            sha.txt
+            /tmp/frontend-image.tar
+          retention-days: 1
+
+  deploy:
+    name: Deploy static to VPS
+    runs-on:
+      - self-hosted
+      - hetzner
+      - production
+    needs: build
+    permissions:
+      packages: read
+    steps:
+      - name: Download deploy meta
+        uses: actions/download-artifact@v4
+        with:
+          name: deploy-meta
+
+      - name: Set image SHA
+        id: sha
+        run: echo "full=$(cat sha.txt)" >> $GITHUB_OUTPUT
+
+      - name: Load frontend image
+        run: docker load -i frontend-image.tar
+
+      - name: Prepare app directory
+        run: mkdir -p "/opt/apps/${{ env.APP_SLUG }}"
+
+      - name: Write docker-compose.yml
+        run: |
+          FRONTEND_IMAGE="${{ env.APP_SLUG }}-frontend:${{ steps.sha.outputs.full }}"
+          cat > "/opt/apps/${{ env.APP_SLUG }}/docker-compose.yml" <<EOF
+          version: "3.9"
+          services:
+            frontend:
+              image: ${FRONTEND_IMAGE}
+              restart: unless-stopped
+              ports:
+                - "${{ env.FRONTEND_PORT }}:80"
+          EOF
+
+      - name: Pull and run frontend
+        run: |
+          cd "/opt/apps/${{ env.APP_SLUG }}"
+          docker compose up -d --force-recreate --remove-orphans
+
+      - name: Health check frontend
+        run: |
+          for i in $(seq 1 10); do
+            curl -sf "http://localhost:${{ env.FRONTEND_PORT }}/" && echo "frontend healthy" && exit 0
+            sleep 3
+          done
+          echo "frontend health check failed" && exit 1
